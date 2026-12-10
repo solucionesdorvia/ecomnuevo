@@ -4,9 +4,14 @@ import { revalidatePath } from "next/cache";
 import type { LogisticState } from "@prisma/client";
 import { requireRole } from "@/lib/auth";
 import { db } from "@/lib/db";
-import { advanceOrderState, confirmOrderPayment, discardUnpaidTransfer, OrderError } from "@/lib/orders";
+import { advanceOrderState, confirmOrderPayment, discardUnpaidTransfer, OrderError, RefundError } from "@/lib/orders";
 
-export type AdvanceState = { error?: string; ok?: boolean };
+export type AdvanceState = {
+  error?: string;
+  ok?: boolean;
+  /** Falló la devolución en la pasarela. */
+  refundFailed?: boolean;
+};
 
 export async function advanceState(_prev: AdvanceState, formData: FormData): Promise<AdvanceState> {
   const actor = await requireRole("OPERADOR", "ADMIN");
@@ -15,8 +20,15 @@ export async function advanceState(_prev: AdvanceState, formData: FormData): Pro
   const note = String(formData.get("note") ?? "");
 
   try {
-    await advanceOrderState({ orderId, toState, actorId: actor.id, note });
+    await advanceOrderState({
+      orderId,
+      toState,
+      actorId: actor.id,
+      note,
+      refundedInPortal: formData.get("refundedInPortal") === "1",
+    });
   } catch (e) {
+    if (e instanceof RefundError) return { error: e.message, refundFailed: true };
     if (e instanceof OrderError) return { error: e.message };
     throw e;
   }

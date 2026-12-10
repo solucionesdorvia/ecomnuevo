@@ -10,6 +10,8 @@ import type { Mail } from "@/lib/mailer";
 import type { Cart } from "@/lib/cart";
 
 export class OrderError extends Error {}
+/** La pasarela no aceptó la devolución: el pedido sigue como estaba. */
+export class RefundError extends OrderError {}
 
 /** Un mail que no sale no puede deshacer un pago ni un cambio de estado ya guardados. */
 async function sendSafe(mail: Mail): Promise<void> {
@@ -34,7 +36,12 @@ export async function createOrderFromCart(args: {
   const { cart } = args;
   if (cart.items.length === 0) throw new OrderError("El carrito está vacío.");
 
-  const courier = checkCourierLimits(cart.totalUsd, cart.totalWeightKg, speciesCounts(cart.items));
+  const courier = checkCourierLimits(
+    cart.totalUsd,
+    cart.totalWeightKg,
+    speciesCounts(cart.items),
+    cart.totalVolumeM3,
+  );
   if (!courier.ok) throw new OrderError(courier.errors.join(" "));
 
   const address = await db.address.findFirst({ where: { id: args.addressId, userId: args.userId } });
@@ -73,7 +80,7 @@ export async function confirmOrderPayment(
   orderId: string,
   /** Quién la confirmó a mano (transferencia). Sin actor = la pasarela. */
   actorId?: string,
-): Promise<{ ok: boolean; reason?: string }> {
+): Promise<{ ok: boolean; reason?: string; pending?: boolean }> {
   const order = await db.order.findUnique({
     where: { id: orderId },
     include: { user: true, items: { include: { product: true } } },
@@ -98,15 +105,25 @@ export async function confirmOrderPayment(
     }
   }
   const confirmation = await getProviderByName(providerName).confirmPayment(order.paymentExternalId);
+  // Todavía sin resultado (el banco no contestó o el webhook no llegó): no se
+  // toca el pedido; se vuelve a consultar más tarde.
+  if (confirmation.status === "pending") return { ok: false, pending: true, reason: confirmation.reason };
   if (confirmation.status !== "approved") {
     await db.order.update({ where: { id: orderId }, data: { paymentStatus: "FALLIDO" } });
     return { ok: false, reason: confirmation.reason };
   }
 
   const suppliers = [...new Set(order.items.map((i) => i.product.supplierId))];
-  await db.$transaction([
-    db.order.update({ where: { id: orderId }, data: { paymentStatus: "PAGADO" } }),
-    db.statusEvent.create({
+  // El webhook de la pasarela y la vuelta del cliente pueden llegar al mismo
+  // tiempo: solo el primero que pasa el pedido a PAGADO arma la operación (y
+  // manda los mails); el otro ve count 0 y sale sin duplicar nada.
+  const won = await db.$transaction(async (tx) => {
+    const { count } = await tx.order.updateMany({
+      where: { id: orderId, paymentStatus: { not: "PAGADO" } },
+      data: { paymentStatus: "PAGADO" },
+    });
+    if (count === 0) return false;
+    await tx.statusEvent.create({
       data: {
         orderId,
         fromState: null,
@@ -114,12 +131,14 @@ export async function confirmOrderPayment(
         note: actorId ? "Transferencia verificada" : "Pago confirmado",
         actorId: actorId ?? null,
       },
-    }),
-    db.shipment.upsert({ where: { orderId }, create: { orderId }, update: {} }),
-    ...suppliers.map((supplierId) =>
-      db.procurementOrder.create({ data: { orderId, supplierId } }),
-    ),
-  ]);
+    });
+    await tx.shipment.upsert({ where: { orderId }, create: { orderId }, update: {} });
+    for (const supplierId of suppliers) {
+      await tx.procurementOrder.create({ data: { orderId, supplierId } });
+    }
+    return true;
+  });
+  if (!won) return { ok: true };
 
   await sendSafe(
     paymentConfirmedMail({
@@ -163,6 +182,8 @@ export async function advanceOrderState(args: {
   toState: LogisticState;
   actorId: string;
   note?: string;
+  /** El operador ya devolvió la plata desde el Portal de Getnet (solo Getnet). */
+  refundedInPortal?: boolean;
 }): Promise<void> {
   const order = await db.order.findUnique({ where: { id: args.orderId }, include: { user: true } });
   if (!order) throw new OrderError("Pedido inexistente.");
@@ -183,6 +204,12 @@ export async function advanceOrderState(args: {
   let note = args.note?.trim() || undefined;
   if (args.toState === "CANCELADO" && order.paymentProvider === "transferencia") {
     note = `${note} — la transferencia se devuelve a mano, a la cuenta de origen`;
+  } else if (args.toState === "CANCELADO" && order.paymentProvider === "getnet" && args.refundedInPortal) {
+    // Getnet puede no tener habilitada la devolución por API: el operador la
+    // hace en el Portal y lo declara acá. No se llama a la API para no devolver
+    // dos veces; queda registrado quién lo marcó (actorId del evento).
+    note = `${note} — pago devuelto desde el Portal de Getnet`;
+    refunded = true;
   } else if (args.toState === "CANCELADO" && order.paymentExternalId) {
     const { getProviderByName } = await import("@/lib/payments");
     try {
@@ -191,8 +218,8 @@ export async function advanceOrderState(args: {
       );
       refunded = true;
     } catch (e) {
-      throw new OrderError(
-        `No se pudo reembolsar el pago en el procesador: ${e instanceof Error ? e.message : "error desconocido"}. El pedido NO se canceló.`,
+      throw new RefundError(
+        `No se pudo reembolsar el pago en el procesador: ${e instanceof Error ? e.message.replace(/\.$/, "") : "error desconocido"}. El pedido NO se canceló.`,
       );
     }
   }
