@@ -8,6 +8,7 @@ import {
   createOrderFromCart,
   discardUnpaidTransfer,
   OrderError,
+  RefundError,
 } from "./orders";
 import { getPaymentProvider } from "./payments";
 import { MockProvider } from "./payments/mock";
@@ -485,6 +486,46 @@ describe("advanceOrderState", () => {
     const mock = await db.mockPayment.findUniqueOrThrow({
       where: { externalId: after.paymentExternalId! },
     });
+    expect(mock.status).toBe("refunded");
+  });
+
+  it("Getnet: si la devolución por API falla no se cancela; declarada en el Portal, sí", async () => {
+    const order = await paidOrder();
+    await db.order.update({
+      where: { id: order.id },
+      data: { paymentProvider: "getnet", paymentExternalId: "pi_test" },
+    });
+    const fetchMock = vi.fn(async () => new Response("Policy not allow access resource", { status: 403 }));
+    vi.stubEnv("GETNET_CLIENT_ID", "cid");
+    vi.stubEnv("GETNET_CLIENT_SECRET", "cs");
+    vi.stubGlobal("fetch", fetchMock);
+    resetGetnetTokenCache();
+    try {
+      const cancelar = { orderId: order.id, toState: "CANCELADO" as const, actorId: user.id, note: "Sin stock" };
+      await expect(advanceOrderState(cancelar)).rejects.toThrow(RefundError);
+      expect((await db.order.findUniqueOrThrow({ where: { id: order.id } })).state).toBe("PAGADO");
+
+      fetchMock.mockClear();
+      await advanceOrderState({ ...cancelar, refundedInPortal: true });
+      expect(fetchMock).not.toHaveBeenCalled(); // no se devuelve dos veces
+      const after = await db.order.findUniqueOrThrow({ where: { id: order.id } });
+      expect(after.state).toBe("CANCELADO");
+      expect(after.paymentStatus).toBe("REEMBOLSADO");
+      expect(after.cancelReason).toMatch(/devuelto desde el Portal de Getnet/);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+      resetGetnetTokenCache();
+    }
+  });
+
+  it("refundedInPortal no saltea la devolución de otras pasarelas", async () => {
+    const order = await paidOrder();
+    await advanceOrderState({
+      orderId: order.id, toState: "CANCELADO", actorId: user.id, note: "x", refundedInPortal: true,
+    });
+    const after = await db.order.findUniqueOrThrow({ where: { id: order.id } });
+    const mock = await db.mockPayment.findUniqueOrThrow({ where: { externalId: after.paymentExternalId! } });
     expect(mock.status).toBe("refunded");
   });
 

@@ -132,7 +132,11 @@ export default async function OperadorPedidoPage({ params }: { params: Promise<{
           <section className="rounded-xl border-2 border-primary/30 bg-surface p-4">
             <h2 className="mb-3 font-semibold">Avanzar estado</h2>
             {canOperate ? (
-              <AdvanceStateForm orderId={order.id} nextStates={validNextStates(order.state)} />
+              <AdvanceStateForm
+                orderId={order.id}
+                nextStates={validNextStates(order.state)}
+                paidWithGetnet={order.paymentProvider === "getnet"}
+              />
             ) : order.paymentStatus === "PENDIENTE" && order.paymentProvider === "transferencia" ? (
               <TransferPendingPanel
                 orderId={order.id}

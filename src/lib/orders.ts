@@ -10,6 +10,8 @@ import type { Mail } from "@/lib/mailer";
 import type { Cart } from "@/lib/cart";
 
 export class OrderError extends Error {}
+/** La pasarela no aceptó la devolución: el pedido sigue como estaba. */
+export class RefundError extends OrderError {}
 
 /** Un mail que no sale no puede deshacer un pago ni un cambio de estado ya guardados. */
 async function sendSafe(mail: Mail): Promise<void> {
@@ -180,6 +182,8 @@ export async function advanceOrderState(args: {
   toState: LogisticState;
   actorId: string;
   note?: string;
+  /** El operador ya devolvió la plata desde el Portal de Getnet (solo Getnet). */
+  refundedInPortal?: boolean;
 }): Promise<void> {
   const order = await db.order.findUnique({ where: { id: args.orderId }, include: { user: true } });
   if (!order) throw new OrderError("Pedido inexistente.");
@@ -200,6 +204,12 @@ export async function advanceOrderState(args: {
   let note = args.note?.trim() || undefined;
   if (args.toState === "CANCELADO" && order.paymentProvider === "transferencia") {
     note = `${note} — la transferencia se devuelve a mano, a la cuenta de origen`;
+  } else if (args.toState === "CANCELADO" && order.paymentProvider === "getnet" && args.refundedInPortal) {
+    // Getnet puede no tener habilitada la devolución por API: el operador la
+    // hace en el Portal y lo declara acá. No se llama a la API para no devolver
+    // dos veces; queda registrado quién lo marcó (actorId del evento).
+    note = `${note} — pago devuelto desde el Portal de Getnet`;
+    refunded = true;
   } else if (args.toState === "CANCELADO" && order.paymentExternalId) {
     const { getProviderByName } = await import("@/lib/payments");
     try {
@@ -208,8 +218,8 @@ export async function advanceOrderState(args: {
       );
       refunded = true;
     } catch (e) {
-      throw new OrderError(
-        `No se pudo reembolsar el pago en el procesador: ${e instanceof Error ? e.message : "error desconocido"}. El pedido NO se canceló.`,
+      throw new RefundError(
+        `No se pudo reembolsar el pago en el procesador: ${e instanceof Error ? e.message.replace(/\.$/, "") : "error desconocido"}. El pedido NO se canceló.`,
       );
     }
   }

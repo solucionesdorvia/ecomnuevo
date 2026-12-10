@@ -74,28 +74,43 @@ export async function startCheckout(_prev: CheckoutState, formData: FormData): P
     const metodo = cardPaymentsEnabled() ? String(formData.get("metodo") ?? "tarjeta") : "transferencia";
     const provider = metodo === "transferencia" ? getProviderByName("transferencia") : getPaymentProvider();
     const address = await db.address.findUniqueOrThrow({ where: { id: addressId } });
-    const checkout = await provider.createCheckout({
-      orderId: order.id,
-      orderNumber: order.number,
-      totalUsd: order.totalUsd.toNumber(),
-      customerEmail: user.email,
-      successUrl: `/checkout/confirmacion?pedido=${order.id}`,
-      cancelUrl: `/checkout?cancelado=1`,
-      errorUrl: `/checkout?error=pago`,
-      customer: {
-        name: user.name,
-        docType: doc.type,
-        docNumber: doc.normalized,
-        address: {
-          street: address.street,
-          apartment: address.apartment,
-          city: address.city,
-          province: address.province,
-          zipCode: address.zipCode,
-          phone: address.phone,
+    let checkout;
+    try {
+      checkout = await provider.createCheckout({
+        orderId: order.id,
+        orderNumber: order.number,
+        totalUsd: order.totalUsd.toNumber(),
+        customerEmail: user.email,
+        successUrl: `/checkout/confirmacion?pedido=${order.id}`,
+        cancelUrl: `/checkout?cancelado=1`,
+        errorUrl: `/checkout?error=pago`,
+        customer: {
+          name: user.name,
+          docType: doc.type,
+          docNumber: doc.normalized,
+          address: {
+            street: address.street,
+            apartment: address.apartment,
+            city: address.city,
+            province: address.province,
+            zipCode: address.zipCode,
+            phone: address.phone,
+          },
         },
-      },
-    });
+      });
+    } catch (e) {
+      // La pasarela está caída o rechazó los datos: no se cobró nada. El pedido
+      // queda FALLIDO (no aparece en ninguna lista), el carrito sigue intacto y
+      // el cliente puede reintentar o pasarse a transferencia.
+      console.error(`[checkout] ${provider.name} no pudo iniciar el pago del pedido ${order.number}:`, e);
+      await db.order.update({
+        where: { id: order.id },
+        data: { paymentProvider: provider.name, paymentStatus: "FALLIDO" },
+      });
+      return {
+        error: "No pudimos abrir el pago con tarjeta. No se te cobró nada: probá de nuevo en un rato o elegí transferencia.",
+      };
+    }
     await db.order.update({
       where: { id: order.id },
       data: { paymentProvider: provider.name, paymentExternalId: checkout.externalId },

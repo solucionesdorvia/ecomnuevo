@@ -181,7 +181,7 @@ export function CheckoutForm({
               <span className="flex-1">
                 <span className="flex items-center gap-2 font-medium">
                   <CreditCard className="size-4 text-primary" />{" "}
-                  {cardArsTotal != null ? "Tarjeta de crédito o débito" : "Tarjeta de crédito"}
+                  {cardArsTotal != null ? "Tarjeta o QR" : "Tarjeta de crédito"}
                 </span>
                 {cardArsTotal != null ? (
                   <span className="mt-0.5 block text-xs text-muted">
